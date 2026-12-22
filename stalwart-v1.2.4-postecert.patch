@@ -1,0 +1,160 @@
+diff --git a/crates/smtp/src/outbound/delivery.rs b/crates/smtp/src/outbound/delivery.rs
+--- a/crates/smtp/src/outbound/delivery.rs
++++ b/crates/smtp/src/outbound/delivery.rs
+@@ -20,15 +20,17 @@
+ use crate::queue::spool::{DSN_RETRY, EventLock, SmtpSpool};
+ use crate::queue::throttle::IsAllowed;
+ use crate::queue::{
+-    Error, FROM_REPORT, HostResponse, Message, MessageWrapper, Metadata, QueueEnvelope,
++    Error, FROM_AUTHENTICATED, FROM_REPORT, HostResponse, Message, MessageWrapper, Metadata,
++    QueueEnvelope,
+     QueuedMessage, RecipientBlob, Status, eval_strategy,
+ };
+ use crate::reporting::send::MtaReportSend;
+ use crate::{queue::ErrorDetails, reporting::tls::TlsRptOptions};
+ use ahash::AHashMap;
+-use common::config::smtp::queue::RoutingStrategy;
++use common::config::smtp::queue::{HostOrIp, RoutingStrategy};
+ use common::config::smtp::resolver::MtaStsFailureKind;
+ use common::config::{server::ServerProtocol, smtp::report::AggregateFrequency};
++use common::expr::{Constant, ExpressionItem, if_block::IfBlock};
+ use common::ipc::{PolicyType, QueueEvent, QueueEventStatus, TlsEvent};
+ use common::{Server, expr::Bump};
+ use compact_str::{CompactString, ToCompactString, format_compact};
+@@ -49,6 +51,41 @@
+ enum RcptCopy<'x> {
+     Headers(&'x [u8]),
+     Blob(&'x RecipientBlob),
++}
++
++// Keep cross-domain recipients together when submitting to PosteCert.
++const POSTECERT_RELAY: &str = "mail.postecert.it";
++
++fn is_constant_strategy(strategy: &IfBlock) -> bool {
++    strategy.if_then.is_empty()
++        && matches!(
++            strategy.default.items.as_ref(),
++            [ExpressionItem::Constant(Constant::String(_))]
++        )
++}
++
++fn relay_group_domain<'x>(
++    recipient_domain: &'x str,
++    route: &RoutingStrategy,
++    group_postecert: bool,
++) -> &'x str {
++    if group_postecert
++        && matches!(
++            route,
++            RoutingStrategy::Relay(relay)
++                if relay.port == 465
++                    && relay.protocol == ServerProtocol::Smtp
++                    && relay.tls_implicit
++                    && !relay.tls_allow_invalid_certs
++                    && relay.auth.is_some()
++                    && matches!(&relay.address, HostOrIp::Host(host)
++                        if host.eq_ignore_ascii_case(POSTECERT_RELAY))
++        )
++    {
++        POSTECERT_RELAY
++    } else {
++        recipient_domain
++    }
+ }
+ 
+ impl QueuedMessage {
+@@ -303,6 +340,13 @@
+ 
+         // Group recipients by route
+         let queue_config = &server.core.smtp.queue;
++        // A grouped delivery evaluates outbound policy using the first recipient.
++        // Keep normal per-domain grouping if policy could depend on the recipient.
++        let group_postecert = message.message.flags & FROM_AUTHENTICATED != 0
++            && queue_config.outbound_limiters.rcpt.is_empty()
++            && queue_config.outbound_limiters.remote.is_empty()
++            && is_constant_strategy(&queue_config.connection)
++            && is_constant_strategy(&queue_config.tls);
+         let now_ = now();
+         let mut arena = Bump::new();
+         let mut routes: AHashMap<(&str, &RoutingStrategy, Option<RcptCopy>), Vec<usize>> =
+@@ -358,7 +402,11 @@
+                     .or(default_copy);
+ 
+                 routes
+-                    .entry((rcpt.domain_part(), route, rcpt_copy))
++                    .entry((
++                        relay_group_domain(rcpt.domain_part(), route, group_postecert),
++                        route,
++                        rcpt_copy,
++                    ))
+                     .or_default()
+                     .push(rcpt_idx);
+             }
+@@ -1901,3 +1949,67 @@
+         }));
+     }
+ }
++
++#[cfg(test)]
++mod postecert_relay_grouping {
++    use super::*;
++    use common::config::smtp::{
++        oauth::RelayAuth,
++        queue::{RelayConfig, RelayTlsConnectors},
++    };
++    use directory::Credentials;
++
++    fn relay(host: &str, port: u16) -> RoutingStrategy {
++        RoutingStrategy::Relay(RelayConfig {
++            address: HostOrIp::Host(host.into()),
++            port,
++            protocol: ServerProtocol::Smtp,
++            auth: Some(RelayAuth::Static(Arc::new(Credentials::Basic {
++                username: "test@example.invalid".into(),
++                secret: "not-a-real-credential".into(),
++                mfa_token: None,
++            }))),
++            tls_implicit: true,
++            tls_allow_invalid_certs: false,
++            tls_connectors: RelayTlsConnectors::Default,
++        })
++    }
++
++    #[test]
++    fn groups_cross_domain_recipients_for_one_postecert_route() {
++        let route = relay(POSTECERT_RELAY, 465);
++        let mut groups = AHashMap::new();
++
++        for domain in ["a.example", "b.example", "c.example"] {
++            *groups
++                .entry((
++                    relay_group_domain(domain, &route, true),
++                    &route,
++                    None::<RcptCopy<'_>>,
++                ))
++                .or_insert(0) += 1;
++        }
++
++        assert_eq!(groups.len(), 1);
++        assert_eq!(groups.values().next(), Some(&3));
++    }
++
++    #[test]
++    fn preserves_non_postecert_and_ineligible_delivery_grouping() {
++        let route = relay(POSTECERT_RELAY, 465);
++        let other_host = relay("smtp.example.invalid", 465);
++        let other_port = relay(POSTECERT_RELAY, 587);
++        assert_eq!(relay_group_domain("a.example", &route, false), "a.example");
++        assert_eq!(relay_group_domain("a.example", &other_host, true), "a.example");
++        assert_eq!(relay_group_domain("b.example", &other_port, true), "b.example");
++        assert_eq!(
++            relay_group_domain("c.example", &RoutingStrategy::Local, true),
++            "c.example",
++        );
++        let mut no_auth = route.clone();
++        if let RoutingStrategy::Relay(relay) = &mut no_auth {
++            relay.auth = None;
++        }
++        assert_eq!(relay_group_domain("d.example", &no_auth, true), "d.example");
++    }
++}
