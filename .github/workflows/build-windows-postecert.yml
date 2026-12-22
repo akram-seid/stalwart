@@ -1,0 +1,109 @@
+name: Build patched Stalwart 1.2.4 for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - postecert-1.2.4-windows
+    paths:
+      - 'crates/smtp/src/outbound/delivery.rs'
+      - 'stalwart-v1.2.4-postecert.patch'
+      - '.github/workflows/build-windows-postecert.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  CARGO_NET_GIT_FETCH_WITH_CLI: true
+  AWS_LC_SYS_PREBUILT_NASM: 1
+
+concurrency:
+  group: stalwart-pec-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout patched Stalwart source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the release and exact applied patch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $upstream = 'efe45e298babd96a7c20118bdb465990ff73a754'
+          git merge-base --is-ancestor $upstream HEAD
+          if ((git rev-parse "${upstream}:crates/smtp/src/outbound/delivery.rs").Trim() -ne '54087c91f20bc52b8a55f191cb482c5b106153a0') {
+            throw 'Unexpected upstream delivery.rs blob'
+          }
+          if ((git rev-parse HEAD:crates/smtp/src/outbound/delivery.rs).Trim() -ne '9e698a05a3dbaf45141ca84a1ddcbefd6896fff7') {
+            throw 'Unexpected patched delivery.rs blob'
+          }
+          $allowed = @('crates/smtp/src/outbound/delivery.rs', 'stalwart-v1.2.4-postecert.patch', 'POSTECERT-PATCH.md', '.github/workflows/build-windows-postecert.yml')
+          $unexpected = @(git diff --name-only $upstream HEAD | Where-Object { $_ -notin $allowed })
+          if ($unexpected.Count -ne 0) { throw "Unexpected source changes: $unexpected" }
+          git apply --reverse --check stalwart-v1.2.4-postecert.patch
+          git diff --check $upstream HEAD -- crates/smtp/src/outbound/delivery.rs
+          git diff --stat $upstream HEAD
+
+      - name: Install Windows Rust target
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Run recipient grouping regression tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p smtp --lib --features "enterprise store/sqlite" postecert_relay_grouping
+
+      - name: Build with upstream Windows release features
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p stalwart --no-default-features --features "sqlite postgres mysql rocks foundationdb s3 redis keep azure nats enterprise exchange"
+
+      - name: Package executable and checksum
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/stalwart.exe artifacts/stalwart.exe
+          Copy-Item stalwart-v1.2.4-postecert.patch artifacts/
+          $version = (& ./artifacts/stalwart.exe --version | Out-String).Trim()
+          if ($version -notmatch '1\.2\.4') {
+            throw "Unexpected executable version: $version"
+          }
+          $hash = (Get-FileHash artifacts/stalwart.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  stalwart.exe" | Set-Content artifacts/SHA256SUMS.txt -Encoding ascii
+          @(
+            "Version: $version"
+            "Upstream: efe45e298babd96a7c20118bdb465990ff73a754"
+            "Build repository commit: $env:GITHUB_SHA"
+            "Rust: $(rustc --version)"
+            "Cargo: $(cargo --version)"
+            "Target: x86_64-pc-windows-msvc"
+            "Patch SHA256: $((Get-FileHash stalwart-v1.2.4-postecert.patch -Algorithm SHA256).Hash)"
+            "Grouping unit tests: passed"
+          ) | Set-Content artifacts/BUILD.txt -Encoding utf8
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: stalwart-1.2.4-postecert-windows-x64
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
